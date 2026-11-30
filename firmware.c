@@ -36,9 +36,9 @@
 #define CTRL_DT_US          1000u             // 1 kHz control loop
 #define CTRL_DT_S           0.001f
 
-#define MAX_ACCEL           60.0f             // rad/s^2
-#define MAX_VEL             15.0f             // rad/s (~143 RPM)
-#define BRAKE_ACCEL         40.0f             // rad/s^2 soft-endstop braking
+#define MAX_ACCEL           350.0f            // rad/s^2 hard firmware ceiling (calibrated in sysid.py)
+#define MAX_VEL             28.0f             // rad/s (~267 RPM)
+#define BRAKE_ACCEL         160.0f            // rad/s^2 soft-endstop braking
 #define ENDSTOP_MARGIN      0.12f             // rad (~7 deg) inside physical stops
 
 #define HOME_VEL            2.0f              // rad/s steady homing speed
@@ -46,19 +46,15 @@
 #define HOME_MIN_SPAN       0.30f             // rad minimum valid travel
 #define HOME_BLIND_US       250000u           // ignore DIAG during initial ramp
 #define HOME_TIMEOUT_US     10000000u
-
-#define ACTIVE_BLIND_US     150000u
-#define ACTIVE_STALL_MS     50u               // continuous DIAG high to trip in ACTIVE
-#define ACTIVE_STALL_VEL    1.7f              // rad/s min speed for active stall check
 #define USB_WATCHDOG_US     300000u
 
 // TMC2209 (Adafruit 0.05 ohm sense resistor, vsense=1 -> I_RMS ~= (CS+1)*0.0568 A)
-#define TMC_IRUN            21u               // ~1.25 A RMS
+#define TMC_IRUN            25u               // ~1.48 A RMS (at 1.5 A motor rating for whip swing-up)
 #define TMC_IHOLD           8u                // ~0.51 A RMS
-#define TMC_SGTHRS_HOME     60u               // sensitive (trip when SG_RESULT < 120)
-#define TMC_SGTHRS_ACTIVE   10u               // crash-only (trip when SG_RESULT < 20)
+#define TMC_SGTHRS_HOME     60u               // StallGuard threshold for homing (trip < 120)
 #define TMC_TCOOLTHRS_HOME  1000u             // >= ~0.74 rad/s
-#define TMC_TCOOLTHRS_ACT   450u              // >= ~1.64 rad/s
+#define TMC_GCONF_STEALTH   ((1u << 6) | (1u << 7) | (1u << 8))
+#define TMC_GCONF_SPREAD    (TMC_GCONF_STEALTH | (1u << 2))
 
 // USB binary protocol (USB CDC guarantees packet integrity/ordering in hardware)
 #define CMD_MAGIC           0xAA55u
@@ -167,7 +163,7 @@ static bool tmc_init(void) {
     if ((ioin >> 24) != 0x21u) return false;
 
     tmc_write(0x01u, 0x07u);                                                       // GSTAT: clear flags
-    tmc_write(0x00u, (1u << 6) | (1u << 7) | (1u << 8));                           // GCONF: StealthChop + UART + MRES
+    tmc_write(0x00u, TMC_GCONF_STEALTH);                                           // GCONF: StealthChop + UART + MRES
     tmc_write(0x6Cu, 3u | (5u << 4) | (2u << 15) | (1u << 17) | (4u << 24) | (1u << 28)); // CHOPCONF: vsense=1, 1/16, intpol
     tmc_write(0x10u, TMC_IHOLD | (TMC_IRUN << 8) | (6u << 16));                    // IHOLD_IRUN
     tmc_write(0x11u, 20u);                                                         // TPOWERDOWN
@@ -212,7 +208,7 @@ static void step_alarm_cb(uint alarm_num) {
     busy_wait_us_32(1u);
     gpio_put(PIN_STEP, 1);
     g_steps += dir;
-    busy_wait_us_32(2u);
+    busy_wait_us_32(1u);
     gpio_put(PIN_STEP, 0);
     arm_step_alarm(time_us_64() + period);
 }
@@ -226,7 +222,7 @@ static void stepper_set_vel(float vel_rad_s) {
         g_step_us = 0; g_step_dir = 0; g_alarm_on = false;
         hardware_alarm_cancel(0);
     } else {
-        uint32_t period = (uint32_t)clampf(1000000.0f / abs_sps, 45.0f, 100000.0f);
+        uint32_t period = (uint32_t)clampf(1000000.0f / abs_sps, 25.0f, 100000.0f);
         g_step_dir = (sps > 0.0f) ? 1 : -1;
         g_step_us = period;
         uint64_t now = time_us_64();
@@ -245,24 +241,22 @@ static void stepper_set_vel(float vel_rad_s) {
 enum { HOME_SEEK_NEG, HOME_SEEK_POS, HOME_CENTER };
 
 static uint8_t  g_mode = MODE_DISABLED, g_homed = 0, g_faults = 0, g_as5600_status = 0;
-static uint16_t g_sg_result = 0, g_diag_ms = 0;
+static uint16_t g_sg_result = 0;
 static uint32_t g_drv_status = 0;
 
 static float    g_vel = 0.0f, g_accel = 0.0f;
-static int32_t  g_phys_min = 0, g_phys_max = 0;
 static float    g_soft_min = -PI_F, g_soft_max = PI_F;
 
 static float    g_pend_zero = 0.0f, g_pend_pos = 0.0f, g_pend_vel = 0.0f;
 static bool     g_pend_init = false;
 
-static uint64_t g_last_cmd_us = 0, g_active_us = 0, g_home_us = 0;
+static uint64_t g_last_cmd_us = 0, g_home_us = 0;
 static uint8_t  g_home_phase = HOME_SEEK_NEG;
 static int32_t  g_home_min = 0;
 
 static void stop_motor(uint8_t new_mode, uint8_t add_fault, bool clear_faults) {
     g_mode = new_mode;
     g_vel = g_accel = 0.0f;
-    g_diag_ms = 0;
     stepper_set_vel(0.0f);
     gpio_put(PIN_EN, 1);  // disable driver (active-low)
     if (clear_faults) g_faults &= (uint8_t)(FAULT_TMC_UART | FAULT_AS5600_I2C | FAULT_AS5600_MAG);
@@ -299,12 +293,10 @@ static void update_homing(uint64_t now) {
             }
             int32_t center = (g_home_min + hmax) / 2;
             g_steps = hmax - center;
-            g_phys_min = g_home_min - center;
-            g_phys_max = hmax - center;
-            float span = (float)(g_phys_max - g_phys_min) * RAD_PER_STEP;
-            float margin = fminf(ENDSTOP_MARGIN, span * 0.2f);
-            g_soft_min = (float)g_phys_min * RAD_PER_STEP + margin;
-            g_soft_max = (float)g_phys_max * RAD_PER_STEP - margin;
+            float half_span = (float)(hmax - g_home_min) * 0.5f * RAD_PER_STEP;
+            float margin = fminf(ENDSTOP_MARGIN, half_span * 0.4f);
+            g_soft_min = -(half_span - margin);
+            g_soft_max = +(half_span - margin);
             g_home_phase = HOME_CENTER;
             g_home_us = now;
         }
@@ -324,19 +316,6 @@ static void update_active(uint64_t now) {
     if (now - g_last_cmd_us > USB_WATCHDOG_US) { stop_motor(MODE_FAULT, FAULT_WATCHDOG, false); return; }
 
     float pos = (float)g_steps * RAD_PER_STEP;
-
-    // Backup StallGuard crash detector (debounced) + endstop recalibration
-    if (now - g_active_us > ACTIVE_BLIND_US && fabsf(g_vel) >= ACTIVE_STALL_VEL && gpio_get(PIN_DIAG)) {
-        if (++g_diag_ms >= ACTIVE_STALL_MS) {
-            if (g_homed && g_vel > 0.0f && pos > 0.0f) g_steps = g_phys_max;
-            if (g_homed && g_vel < 0.0f && pos < 0.0f) g_steps = g_phys_min;
-            stop_motor(MODE_FAULT, FAULT_STALL, false);
-            return;
-        }
-    } else {
-        g_diag_ms = 0;
-    }
-
     float a = clampf(g_accel, -MAX_ACCEL, MAX_ACCEL);
     g_faults &= (uint8_t)~FAULT_SOFT_LIMIT;
 
@@ -405,17 +384,15 @@ static void handle_cmd(const CmdPacket *cmd, uint64_t now) {
         if (g_mode == MODE_DISABLED) {
             g_faults &= (uint8_t)~(FAULT_STALL | FAULT_WATCHDOG | FAULT_SOFT_LIMIT);
             g_mode = MODE_ACTIVE;
-            g_active_us = now;
-            g_diag_ms = 0;
-            tmc_write(0x14u, TMC_TCOOLTHRS_ACT);
-            tmc_write(0x40u, TMC_SGTHRS_ACTIVE);
+            tmc_write(0x00u, TMC_GCONF_SPREAD);  // SpreadCycle for max high-speed torque
             gpio_put(PIN_EN, 0);
         }
         if (g_mode == MODE_ACTIVE) g_accel = clampf(cmd->accel, -MAX_ACCEL, MAX_ACCEL);
     } else if (cmd->cmd == CMD_HOME) {
         g_faults &= (uint8_t)~(FAULT_STALL | FAULT_WATCHDOG | FAULT_SOFT_LIMIT);
         g_homed = 0; g_mode = MODE_HOMING; g_home_phase = HOME_SEEK_NEG;
-        g_home_us = now; g_vel = g_accel = 0.0f; g_diag_ms = 0;
+        g_home_us = now; g_vel = g_accel = 0.0f;
+        tmc_write(0x00u, TMC_GCONF_STEALTH);     // StealthChop required for StallGuard4
         tmc_write(0x14u, TMC_TCOOLTHRS_HOME);
         tmc_write(0x40u, TMC_SGTHRS_HOME);
         stepper_set_vel(0.0f);
