@@ -1,9 +1,0 @@
-defaults:
-  - _self_
-  - env: real
-  - wrappers: real_wrappers
-
-wandb_project: "furuta2"
-model_artifact: "model:v64"
-render: False
-nb_episodes: 3
