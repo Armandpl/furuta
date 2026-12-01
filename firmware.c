@@ -49,7 +49,8 @@
 #define USB_WATCHDOG_US     300000u
 
 // TMC2209 (Adafruit 0.05 ohm sense resistor, vsense=1 -> I_RMS ~= (CS+1)*0.0568 A)
-#define TMC_IRUN            25u               // ~1.48 A RMS (at 1.5 A motor rating for whip swing-up)
+#define TMC_IRUN            25u               // ~1.48 A RMS (SpreadCycle active driving)
+#define TMC_IRUN_HOME       14u               // ~0.85 A RMS (gentle StallGuard4 homing with huge SG margin)
 #define TMC_IHOLD           8u                // ~0.51 A RMS
 #define TMC_SGTHRS_HOME     60u               // StallGuard threshold for homing (trip < 120)
 #define TMC_TCOOLTHRS_HOME  1000u             // >= ~0.74 rad/s
@@ -353,8 +354,8 @@ static void poll_sensors(uint32_t tick) {
         else g_faults |= FAULT_AS5600_MAG;
     }
 
-    // Alternate SG_RESULT and DRV_STATUS every 25 ms (~20 Hz each)
-    if ((tick % 25u) == 0u) {
+    // Alternate SG_RESULT and DRV_STATUS every 25 ms when idle/homing (avoid UART blocking during active control)
+    if (g_mode != MODE_ACTIVE && (tick % 25u) == 0u) {
         uint32_t val = 0;
         if (((tick / 25u) & 1u) == 0u) {
             if (tmc_read(0x41u, &val)) { g_sg_result = (uint16_t)(val & 0x3FFu); g_faults &= (uint8_t)~FAULT_TMC_UART; }
@@ -384,17 +385,22 @@ static void handle_cmd(const CmdPacket *cmd, uint64_t now) {
         if (g_mode == MODE_DISABLED) {
             g_faults &= (uint8_t)~(FAULT_STALL | FAULT_WATCHDOG | FAULT_SOFT_LIMIT);
             g_mode = MODE_ACTIVE;
+            tmc_write(0x10u, TMC_IHOLD | (TMC_IRUN << 8) | (6u << 16));
             tmc_write(0x00u, TMC_GCONF_SPREAD);  // SpreadCycle for max high-speed torque
             gpio_put(PIN_EN, 0);
         }
         if (g_mode == MODE_ACTIVE) g_accel = clampf(cmd->accel, -MAX_ACCEL, MAX_ACCEL);
     } else if (cmd->cmd == CMD_HOME) {
-        g_faults &= (uint8_t)~(FAULT_STALL | FAULT_WATCHDOG | FAULT_SOFT_LIMIT);
+        bool reinit = (g_faults & FAULT_TMC_UART) != 0u;
+        g_faults &= (uint8_t)~(FAULT_STALL | FAULT_WATCHDOG | FAULT_SOFT_LIMIT | FAULT_TMC_DRV);
         g_homed = 0; g_mode = MODE_HOMING; g_home_phase = HOME_SEEK_NEG;
-        g_home_us = now; g_vel = g_accel = 0.0f;
-        tmc_write(0x00u, TMC_GCONF_STEALTH);     // StealthChop required for StallGuard4
+        g_vel = g_accel = 0.0f;
+        if (reinit) { if (!tmc_init()) g_faults |= FAULT_TMC_UART; }
+        tmc_write(0x10u, TMC_IHOLD | (TMC_IRUN_HOME << 8) | (6u << 16));
+        tmc_write(0x00u, TMC_GCONF_STEALTH); // StealthChop required for StallGuard4
         tmc_write(0x14u, TMC_TCOOLTHRS_HOME);
         tmc_write(0x40u, TMC_SGTHRS_HOME);
+        g_home_us = time_us_64();
         stepper_set_vel(0.0f);
         gpio_put(PIN_EN, 0);
     } else if (cmd->cmd == CMD_ZERO_PEND) {
