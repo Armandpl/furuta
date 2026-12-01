@@ -3,4 +3,5 @@ build/
 __pycache__/
 *.pyc
 *.mcap
+*.pt
 .DS_Store

@@ -1,601 +1,538 @@
-"""Pure single-mode NumPy 5-state lag-aware box-iLQR controller + Foxglove MCAP logging.
+"""Learned discrete-token Transformer world model + pure cos(alpha) MPPI (PyTorch Metal/MPS).
+
+Zero physics equations, zero system ID beyond find_max_accel.py, zero warmup phase:
+starts from an untrained random Transformer and alternates live rollouts <-> next-token cross-entropy.
 
 Usage:
-  uv run mpc.py --sim          # test swing-up + balance in Raylib simulator (logs mpc.mcap)
-  uv run mpc.py                # run on the real Furuta robot (logs mpc.mcap)
-  uv run mpc.py --bench        # headless 5-trial live benchmark on the real robot
-  uv run mpc.py --no-log       # disable MCAP logging
+  uv run find_max_accel.py                  # calibrate max no-slip accel -> limits.json
+  uv run mpc.py --train --episodes 20       # alternate live rollouts & Transformer training -> world_model.pt
+  uv run mpc.py --train --resume            # continue improving world_model.pt
+  uv run mpc.py                             # run trained world_model.pt interactively in Raylib UI
+  uv run mpc.py --batch 256                 # try different MPPI batch sizes
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import time
+from pathlib import Path
+from typing import Any
 
 import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
 
 from client import FurutaRobot, Mode, draw_panels
-from sim import FurutaParams, McapLog, correct_pend, step as sim_step, wrap_pi
+from find_max_accel import drive_to, load_limits, wait_for_home
+
+N_BINS = 256
+ARM_LIM = 1.45  # rad range mapped to [0, N_BINS - 1]
 
 
-class FurutaMPC:
-    """5-state lag-aware box-iLQR: x = [theta, theta_dot, alpha, alpha_dot, a_eff].
+# -----------------------------------------------------------------------------
+# Minimal Foxglove JSON-Schema MCAP Logger
+# -----------------------------------------------------------------------------
+class McapLog:
+    def __init__(self, path: str | Path) -> None:
+        from mcap.writer import Writer
 
-    Single smooth cost (1 + cos(alpha) + rate penalty (u - a_eff)^2), closed-loop warm start, zero mode switches.
-    """
+        self._fp = Path(path).open("wb")
+        self._w = Writer(self._fp)
+        self._w.start()
+        self._channels: dict[str, int] = {}
 
-    def __init__(
-        self,
-        params: FurutaParams,
-        dt: float = 0.012,
-        horizon: int = 60,
-        max_iters: int = 5,
-        tau_lag: float = 0.006,
-        w_al: float = 250.0,
-        w_ald: float = 0.25,
-        w_th: float = 8.0,
-        w_thd: float = 0.60,
-        w_u: float = 2.0e-3,
-        w_du: float = 4.5e-3,
-        w_lim: float = 2500.0,
-        w_term: float = 6.0,
-    ) -> None:
-        self.p = params
-        self.dt = dt
-        self.H = horizon
-        self.max_iters = max_iters
-        self.beta = 1.0 - math.exp(-dt / tau_lag) if tau_lag > 1e-5 else 1.0
-        self.w_al, self.w_ald = w_al, w_ald
-        self.w_th, self.w_thd = w_th, w_thd
-        self.w_u, self.w_du, self.w_lim, self.w_term = w_u, w_du, w_lim, w_term
-        self.lim = 0.85 * params.limit_max
-        self.U = np.zeros(horizon)
-        self.X = np.zeros((horizon + 1, 5))
-        self.K = np.zeros((horizon, 5))
-        self.a_eff = 0.0
-        self._warm = False
+    def write(self, topic: str, msg: dict[str, Any], time_ns: int) -> None:
+        cid = self._channels.get(topic)
+        if cid is None:
+            name = topic.strip("/").replace("/", "_") or "msg"
+            props = {k: {"type": "boolean" if isinstance(v, bool) else "number" if isinstance(v, (int, float)) else "string"} for k, v in msg.items()}
+            sid = self._w.register_schema(name=name, encoding="jsonschema", data=json.dumps({"title": name, "type": "object", "properties": props}).encode())
+            cid = self._w.register_channel(topic=topic, message_encoding="json", schema_id=sid)
+            self._channels[topic] = cid
+        self._w.add_message(cid, log_time=time_ns, publish_time=time_ns, data=json.dumps(msg).encode())
+
+    def close(self) -> None:
+        if not self._fp.closed:
+            self._w.finish()
+            self._fp.close()
+
+    def __enter__(self) -> McapLog: return self
+    def __exit__(self, *_: object) -> None: self.close()
+
+
+# -----------------------------------------------------------------------------
+# Modern Causal Transformer World Model (RoPE + RMSNorm + SwiGLU + adaLN)
+# -----------------------------------------------------------------------------
+def _apply_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+    def rot(x: torch.Tensor) -> torch.Tensor:
+        x1, x2 = x[..., ::2], x[..., 1::2]
+        return torch.stack((-x2, x1), dim=-1).flatten(-2)
+    return q * cos + rot(q) * sin, k * cos + rot(k) * sin
+
+
+class AdaLNBlock(nn.Module):
+    def __init__(self, d: int, heads: int, drop: float = 0.05) -> None:
+        super().__init__()
+        self.heads, self.hd = heads, d // heads
+        self.norm1 = nn.RMSNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.proj = nn.Linear(d, d, bias=False)
+        self.norm2 = nn.RMSNorm(d)
+        self.w12 = nn.Linear(d, 4 * d, bias=False)
+        self.w3 = nn.Linear(2 * d, d, bias=False)
+        self.drop = nn.Dropout(drop)
+        self.ada = nn.Sequential(nn.SiLU(), nn.Linear(d, 6 * d))
+        # Small random init so an untrained net responds to actions -> natural Episode-1 exploration
+        nn.init.normal_(self.ada[-1].weight, std=0.05)
+        nn.init.zeros_(self.ada[-1].bias)
+
+    def forward(self, x: torch.Tensor, c: torch.Tensor, rcos: torch.Tensor, rsin: torch.Tensor) -> torch.Tensor:
+        B, T, D = x.shape
+        sh1, sc1, g1, sh2, sc2, g2 = self.ada(c).chunk(6, dim=-1)
+        h = self.norm1(x) * (1.0 + sc1) + sh1
+        q, k, v = self.qkv(h).view(B, T, 3, self.heads, self.hd).unbind(2)
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q, k = _apply_rope(q, k, rcos, rsin)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + g1 * self.drop(self.proj(y.transpose(1, 2).contiguous().view(B, T, D)))
+        h = self.norm2(x) * (1.0 + sc2) + sh2
+        u, gate = self.w12(h).chunk(2, dim=-1)
+        return x + g2 * self.drop(self.w3(F.silu(gate) * u))
+
+
+class FurutaWorldModel(nn.Module):
+    """Action-conditioned Transformer predicting next arm & pendulum discrete tokens via plain cross-entropy."""
+
+    def __init__(self, ctx_len: int = 3, pred_len: int = 8, d: int = 64, layers: int = 2, heads: int = 4) -> None:
+        super().__init__()
+        self.K, self.P, self.T = ctx_len, pred_len, ctx_len + pred_len
+
+        self.in_proj = nn.Linear(3, d)  # [arm / ARM_LIM, sin(pend), cos(pend)]
+        self.future_q = nn.Parameter(torch.randn(1, pred_len, d) * 0.02)
+        self.act_mlp = nn.Sequential(nn.Linear(1, d), nn.SiLU(), nn.Linear(d, d))
+        self.blocks = nn.ModuleList([AdaLNBlock(d, heads) for _ in range(layers)])
+        self.norm_out = nn.RMSNorm(d)
+        self.head_arm = nn.Linear(d, N_BINS)
+        self.head_pend = nn.Linear(d, N_BINS)
+
+        hd = d // heads
+        inv_freq = 1.0 / (1000.0 ** (torch.arange(0, hd, 2).float() / hd))
+        freqs = torch.outer(torch.arange(self.T).float(), inv_freq).repeat_interleave(2, dim=-1)
+        self.register_buffer("rcos", freqs.cos()[None, None, :, :])
+        self.register_buffer("rsin", freqs.sin()[None, None, :, :])
+        pend_ang = (torch.arange(N_BINS).float() + 0.5) / N_BINS * (2.0 * math.pi) - math.pi
+        self.register_buffer("p_cos", pend_ang.cos())
+        self.register_buffer("p_sin", pend_ang.sin())
+        self.register_buffer("a_bins", torch.linspace(-ARM_LIM, ARM_LIM, N_BINS))
+
+    def forward(self, arm_ctx: torch.Tensor, pend_ctx: torch.Tensor, act_all: torch.Tensor):
+        B = act_all.shape[0]
+        feats = torch.stack([arm_ctx / ARM_LIM, pend_ctx.sin(), pend_ctx.cos()], dim=-1)
+        x = torch.cat([self.in_proj(feats), self.future_q.expand(B, -1, -1)], dim=1)
+        c = self.act_mlp(act_all.unsqueeze(-1))
+        rcos, rsin = self.rcos.to(x.dtype), self.rsin.to(x.dtype)
+        for blk in self.blocks:
+            x = blk(x, c, rcos, rsin)
+        h = self.norm_out(x[:, self.K:])
+        return self.head_arm(h), self.head_pend(h)
+
+    def loss(self, arm_ctx: torch.Tensor, pend_ctx: torch.Tensor, act_all: torch.Tensor,
+             arm_tgt: torch.Tensor, pend_tgt: torch.Tensor) -> torch.Tensor:
+        la, lp = self(arm_ctx, pend_ctx, act_all)
+        tok_a = (((arm_tgt.clamp(-ARM_LIM, ARM_LIM) + ARM_LIM) / (2.0 * ARM_LIM)) * (N_BINS - 1)).round().long().clamp(0, N_BINS - 1)
+        tok_p = ((((pend_tgt + math.pi) % (2.0 * math.pi)) / (2.0 * math.pi)) * N_BINS).long() % N_BINS
+        return F.cross_entropy(la.reshape(-1, N_BINS), tok_a.reshape(-1)) + F.cross_entropy(lp.reshape(-1, N_BINS), tok_p.reshape(-1))
+
+    @torch.no_grad()
+    def rollout_cos(self, arm_ctx: torch.Tensor, pend_ctx: torch.Tensor, u_ctx: torch.Tensor, U_cand: torch.Tensor) -> torch.Tensor:
+        """Roll out H future steps and return expected cos(pendulum_angle) of shape (B, H)."""
+        H, K, P = U_cand.shape[1], self.K, self.P
+        a_c, p_c, u_c = arm_ctx, pend_ctx, u_ctx
+        cos_all = []
+        for ci in range(H // P):
+            uc = U_cand[:, ci * P:(ci + 1) * P]
+            la, lp = self(a_c, p_c, torch.cat([u_c, uc], dim=1))
+            pp = F.softmax(lp.float(), dim=-1)
+            exp_cos = pp @ self.p_cos
+            cos_all.append(exp_cos)
+            if ci + 1 < H // P:
+                na = F.softmax(la.float(), dim=-1) @ self.a_bins
+                np_ = torch.atan2(pp @ self.p_sin, exp_cos)
+                a_c = torch.cat([a_c, na], dim=1)[:, -K:]
+                p_c = torch.cat([p_c, np_], dim=1)[:, -K:]
+                u_c = torch.cat([u_c, uc], dim=1)[:, -K:]
+        return torch.cat(cos_all, dim=1)
+
+
+# -----------------------------------------------------------------------------
+# Simple Pure-cos(alpha) MPPI
+# -----------------------------------------------------------------------------
+class WorldModelMPPI:
+    def __init__(self, model: FurutaWorldModel, max_accel: float, device: torch.device,
+                 horizon: int = 24, batch_size: int = 192, sigma: float = 0.60, rho: float = 0.65) -> None:
+        self.model, self.max_accel, self.dev = model, max_accel, device
+        self.B, self.H, self.sigma = batch_size, horizon, sigma
+        self.U = torch.zeros(horizon, device=device)
+        idx = torch.arange(horizon, dtype=torch.float32)
+        self.L_ar = torch.linalg.cholesky(rho ** torch.abs(idx[:, None] - idx[None, :])).T.to(device)
 
     def reset(self) -> None:
-        self.U[:] = 0.0
-        self.X[:] = 0.0
-        self.K[:] = 0.0
-        self.a_eff = 0.0
-        self._warm = False
+        self.U.zero_()
 
-    def _rollout(
-        self,
-        x0: np.ndarray,
-        U_ref: np.ndarray,
-        X_ref: np.ndarray | None = None,
-        k_ff: np.ndarray | None = None,
-        K_fb: np.ndarray | None = None,
-        alpha_ls: float = 1.0,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        p, h, H, beta = self.p, self.dt, self.H, self.beta
-        w0, gam, kap, dv, u_max = p.omega0_sq, p.gamma, p.kappa, p.d_visc, p.max_accel
-        hh, pi, two_pi = 0.5 * h, math.pi, 2.0 * math.pi
-        sin, cos = math.sin, math.cos
+    @torch.no_grad()
+    def act(self, arm_ctx: np.ndarray, pend_ctx: np.ndarray, u_ctx_norm: np.ndarray, u_now_norm: float) -> float:
+        """Plan next action u_{t+1} while u_now_norm executes for the full dt (pipelined ZOH)."""
+        self.U[:-1] = self.U[1:].clone()
+        self.U[-1] = 0.0
+        eps = (torch.randn(self.B, self.H, device=self.dev) * self.sigma) @ self.L_ar
+        U_cand = (self.U[None, :] + eps).clamp(-1.0, 1.0)
+        U_cand[0] = self.U
+        U_cand[:, 0] = u_now_norm
 
-        u_list = U_ref.tolist()
-        k_list = k_ff.tolist() if k_ff is not None else None
-        fb = K_fb is not None and X_ref is not None
-        x_list = X_ref.tolist() if fb else None
-        K_list = K_fb.tolist() if fb else None
+        a_c = torch.as_tensor(arm_ctx, device=self.dev, dtype=torch.float32)[None, :].expand(self.B, -1)
+        p_c = torch.as_tensor(pend_ctx, device=self.dev, dtype=torch.float32)[None, :].expand(self.B, -1)
+        u_c = torch.as_tensor(u_ctx_norm, device=self.dev, dtype=torch.float32)[None, :].expand(self.B, -1)
 
-        th, thd, al, ald, ae = float(x0[0]), float(x0[1]), float(x0[2]), float(x0[3]), float(x0[4])
-        X_out = [[th, thd, al, ald, ae]]
-        U_out = [0.0] * H
+        with torch.amp.autocast(device_type=self.dev.type, dtype=torch.float16, enabled=(self.dev.type == "mps")):
+            exp_cos = self.model.rollout_cos(a_c, p_c, u_c, U_cand)
 
-        for t in range(H):
-            u = u_list[t]
-            if k_list is not None:
-                u += alpha_ls * k_list[t]
-            if fb:
-                xr, Kt = x_list[t], K_list[t]
-                d2 = ((al - xr[2] + pi) % two_pi) - pi
-                u += Kt[0] * (th - xr[0]) + Kt[1] * (thd - xr[1]) + Kt[2] * d2 + Kt[3] * (ald - xr[3]) + Kt[4] * (ae - xr[4])
-            if u > u_max:
-                u = u_max
-            elif u < -u_max:
-                u = -u_max
-            U_out[t] = u
+        # Pure cos(alpha) cost: minimize E[1 + cos(pendulum_angle)]
+        cost = (1.0 + exp_cos).sum(dim=1) + 3.0 * (1.0 + exp_cos[:, -1])
+        c0 = cost - cost.min()
+        lam = torch.clamp(0.10 * c0.median(), min=1e-5)
+        w = F.softmax(-c0 / lam, dim=0)
+        self.U = (w @ U_cand).clamp(-1.0, 1.0)
+        return float(self.U[1].item()) * self.max_accel
 
-            ae_next = ae + beta * (u - ae)
-            a_mid = 0.5 * (ae + ae_next)
 
-            sa, ca = sin(al), cos(al)
-            aldd1 = -w0 * sa + gam * thd * thd * sa * ca - kap * ca * ae - dv * ald
-            thd_m = thd + hh * a_mid
-            al_m = al + hh * ald
-            ald_m = ald + hh * aldd1
-            sam, cam = sin(al_m), cos(al_m)
-            aldd2 = -w0 * sam + gam * thd_m * thd_m * sam * cam - kap * cam * a_mid - dv * ald_m
+def train_world_model(model: FurutaWorldModel, episodes: list[dict[str, np.ndarray]], max_accel: float,
+                      device: torch.device, steps: int = 600, lr: float = 2.5e-3) -> tuple[float, float]:
+    """Fine-tune the Transformer on all collected episodes with 35/65 recent/replay sampling."""
+    K, P = model.K, model.P
+    ac, pc, act, at, pt, ep_starts = [], [], [], [], [], []
+    for ep in episodes:
+        ep_starts.append(len(ac))
+        a, p_, u = ep["arm"], ep["pend"], ep["u"] / max_accel
+        up = np.concatenate([[0.0], u[:-1]])
+        for t in range(K, len(a) - P):
+            ac.append(a[t - K:t]); pc.append(p_[t - K:t])
+            act.append(np.concatenate([up[t - K:t], u[t - 1:t - 1 + P]]))
+            at.append(a[t:t + P]); pt.append(p_[t:t + P])
 
-            th += h * thd_m
-            thd += h * a_mid
-            al += h * ald_m
-            ald += h * aldd2
-            ae = ae_next
-            X_out.append([th, thd, al, ald, ae])
-        return np.array(X_out, dtype=np.float64), np.array(U_out, dtype=np.float64)
+    ac_t = torch.tensor(np.array(ac), device=device, dtype=torch.float32)
+    pc_t = torch.tensor(np.array(pc), device=device, dtype=torch.float32)
+    act_t = torch.tensor(np.array(act), device=device, dtype=torch.float32)
+    at_t = torch.tensor(np.array(at), device=device, dtype=torch.float32)
+    pt_t = torch.tensor(np.array(pt), device=device, dtype=torch.float32)
 
-    def _jacobians(self, X: np.ndarray, U: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        p, h, H, beta = self.p, self.dt, self.H, self.beta
-        thd, al, ald, ae = X[:H, 1], X[:H, 2], X[:H, 3], X[:H, 4]
-        a_mid = ae + 0.5 * beta * (U - ae)
-        dam_dae, dam_du = 1.0 - 0.5 * beta, 0.5 * beta
+    N, recent_start = len(ac_t), ep_starts[-1]
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, eta_min=lr * 0.1)
 
-        sa, ca = np.sin(al), np.cos(al)
-        aldd1 = -p.omega0_sq * sa + p.gamma * thd * thd * sa * ca - p.kappa * ca * ae - p.d_visc * ald
-        c2a = ca * ca - sa * sa
-        d1_thd = 2.0 * p.gamma * thd * sa * ca
-        d1_al = -p.omega0_sq * ca + p.gamma * thd * thd * c2a + p.kappa * sa * ae
-        d1_ald = -p.d_visc
-        d1_ae = -p.kappa * ca
-
-        thd_m = thd + 0.5 * h * a_mid
-        al_m = al + 0.5 * h * ald
-        ald_m = ald + 0.5 * h * aldd1
-
-        sam, cam = np.sin(al_m), np.cos(al_m)
-        c2am = cam * cam - sam * sam
-        d2_thdm = 2.0 * p.gamma * thd_m * sam * cam
-        d2_alm = -p.omega0_sq * cam + p.gamma * thd_m * thd_m * c2am + p.kappa * sam * a_mid
-        d2_aldm = -p.d_visc
-        d2_amid = -p.kappa * cam
-
-        hh = 0.5 * h * h
-        A = np.zeros((H, 5, 5))
-        A[:, 0, 0] = 1.0
-        A[:, 0, 1] = h
-        A[:, 0, 4] = hh * dam_dae
-        A[:, 1, 1] = 1.0
-        A[:, 1, 4] = h * dam_dae
-        A[:, 2, 1] = hh * d1_thd
-        A[:, 2, 2] = 1.0 + hh * d1_al
-        A[:, 2, 3] = h + hh * d1_ald
-        A[:, 2, 4] = hh * d1_ae
-        A[:, 3, 1] = h * (d2_thdm + d2_aldm * 0.5 * h * d1_thd)
-        A[:, 3, 2] = h * (d2_alm + d2_aldm * 0.5 * h * d1_al)
-        A[:, 3, 3] = 1.0 + h * (d2_alm * 0.5 * h + d2_aldm * (1.0 + 0.5 * h * d1_ald))
-        A[:, 3, 4] = h * (d2_thdm * 0.5 * h * dam_dae + d2_aldm * 0.5 * h * d1_ae + d2_amid * dam_dae)
-        A[:, 4, 4] = 1.0 - beta
-
-        B = np.zeros((H, 5))
-        B[:, 0] = hh * dam_du
-        B[:, 1] = h * dam_du
-        B[:, 3] = h * (d2_thdm * 0.5 * h * dam_du + d2_amid * dam_du)
-        B[:, 4] = beta
-        return A, B
-
-    def _cost(self, X: np.ndarray, U: np.ndarray) -> float:
-        p = self.p
-        th, thd, al, ald, ae = X[:-1, 0], X[:-1, 1], X[:-1, 2], X[:-1, 3], X[:-1, 4]
-        s_stop = th + thd * np.abs(thd) / (2.0 * p.brake_accel)
-        lp = np.maximum(0.0, np.abs(s_stop) - self.lim)
-        lp_th = np.maximum(0.0, np.abs(th) - self.lim)
-        du = U - ae
-        stage = (
-            self.w_al * (1.0 + np.cos(al))
-            + 0.5 * self.w_th * th * th
-            + 0.5 * self.w_thd * thd * thd
-            + 0.5 * self.w_ald * ald * ald
-            + 0.5 * self.w_lim * (lp * lp + lp_th * lp_th)
-            + 0.5 * self.w_u * U * U
-            + 0.5 * self.w_du * du * du
-        )
-        thT, thdT, alT, aldT, aeT = X[-1]
-        sT = thT + thdT * abs(thdT) / (2.0 * p.brake_accel)
-        lpT = max(0.0, abs(sT) - self.lim)
-        term = self.w_term * (
-            self.w_al * (1.0 + math.cos(alT))
-            + 0.5 * (self.w_th * 3.0) * thT * thT
-            + 0.5 * (self.w_thd * 2.0) * thdT * thdT
-            + 0.5 * (self.w_ald * 15.0) * aldT * aldT
-            + 0.5 * self.w_lim * lpT * lpT
-            + 0.5 * self.w_u * aeT * aeT
-        )
-        return (float(np.sum(stage)) + term) * self.dt
-
-    def _cost_derivs(self, X: np.ndarray, U: np.ndarray):
-        p, dt, H = self.p, self.dt, self.H
-        th, thd, al, ald, ae = X[:, 0], X[:, 1], X[:, 2], X[:, 3], X[:, 4]
-
-        lx = np.zeros((H + 1, 5))
-        lxx = np.zeros((H + 1, 5, 5))
-        lux = np.zeros((H, 5))
-
-        du = U - ae[:H]
-        lx[:H, 0] = self.w_th * th[:H]
-        lx[:H, 1] = self.w_thd * thd[:H]
-        lx[:H, 2] = -self.w_al * np.sin(al[:H])
-        lx[:H, 3] = self.w_ald * ald[:H]
-        lx[:H, 4] = -self.w_du * du
-
-        lxx[:H, 0, 0] = self.w_th
-        lxx[:H, 1, 1] = self.w_thd
-        lxx[:H, 2, 2] = self.w_al * np.maximum(0.15, -np.cos(al[:H]))
-        lxx[:H, 3, 3] = self.w_ald
-        lxx[:H, 4, 4] = self.w_du
-        lux[:, 4] = -self.w_du
-
-        s_stop = th[:H] + thd[:H] * np.abs(thd[:H]) / (2.0 * p.brake_accel)
-        ex = np.maximum(0.0, np.abs(s_stop) - self.lim)
-        act = ex > 0.0
-        if np.any(act):
-            sgn = np.sign(s_stop[act])
-            ds = np.abs(thd[:H][act]) / p.brake_accel
-            g = self.w_lim * ex[act] * sgn
-            lx[:H, 0][act] += g
-            lx[:H, 1][act] += g * ds
-            lxx[:H, 0, 0][act] += self.w_lim
-            lxx[:H, 0, 1][act] += self.w_lim * ds
-            lxx[:H, 1, 0][act] += self.w_lim * ds
-            lxx[:H, 1, 1][act] += self.w_lim * ds * ds
-
-        ex_th = np.maximum(0.0, np.abs(th[:H]) - self.lim)
-        act_th = ex_th > 0.0
-        if np.any(act_th):
-            lx[:H, 0][act_th] += self.w_lim * ex_th[act_th] * np.sign(th[:H][act_th])
-            lxx[:H, 0, 0][act_th] += self.w_lim
-
-        wt = self.w_term
-        lx[H, 0] = wt * (self.w_th * 3.0) * th[H]
-        lx[H, 1] = wt * (self.w_thd * 2.0) * thd[H]
-        lx[H, 2] = -wt * self.w_al * math.sin(al[H])
-        lx[H, 3] = wt * (self.w_ald * 15.0) * ald[H]
-        lx[H, 4] = wt * self.w_u * ae[H]
-
-        lxx[H, 0, 0] = wt * (self.w_th * 3.0)
-        lxx[H, 1, 1] = wt * (self.w_thd * 2.0)
-        lxx[H, 2, 2] = wt * self.w_al * max(0.15, -math.cos(al[H]))
-        lxx[H, 3, 3] = wt * (self.w_ald * 15.0)
-        lxx[H, 4, 4] = wt * self.w_u
-
-        sT = th[H] + thd[H] * abs(thd[H]) / (2.0 * p.brake_accel)
-        exT = max(0.0, abs(sT) - self.lim)
-        if exT > 0.0:
-            sgnT = 1.0 if sT >= 0.0 else -1.0
-            dsT = abs(thd[H]) / p.brake_accel
-            gT = wt * self.w_lim * exT * sgnT
-            lx[H, 0] += gT
-            lx[H, 1] += gT * dsT
-            lxx[H, 0, 0] += wt * self.w_lim
-            lxx[H, 0, 1] += wt * self.w_lim * dsT
-            lxx[H, 1, 0] += wt * self.w_lim * dsT
-            lxx[H, 1, 1] += wt * self.w_lim * dsT * dsT
-
-        lx *= dt; lxx *= dt; lux *= dt
-        lu = ((self.w_u * U) + (self.w_du * du)) * dt
-        luu = (self.w_u + self.w_du) * dt
-        return lx, lxx, lu, luu, lux
-
-    def act(self, state: np.ndarray) -> float:
-        """Return arm angular acceleration (rad/s^2) for state [theta, theta_dot, alpha, alpha_dot]."""
-        x0 = np.array([state[0], state[1], state[2], state[3], self.a_eff], dtype=np.float64)
-        u_max, H = self.p.max_accel, self.H
-
-        if self._warm:
-            U_s = np.empty(H); U_s[:-1] = self.U[1:]; U_s[-1] = 0.0
-            X_s = np.empty((H + 1, 5)); X_s[:-1] = self.X[1:]; X_s[-1] = self.X[-1]
-            K_s = np.empty((H, 5)); K_s[:-1] = self.K[1:]; K_s[-1] = self.K[-1]
-            X, U = self._rollout(x0, U_s, X_ref=X_s, K_fb=K_s)
-            J = self._cost(X, U)
-            X_ol, U_ol = self._rollout(x0, U_s)
-            J_ol = self._cost(X_ol, U_ol)
-            if J_ol < J:
-                X, U, J = X_ol, U_ol, J_ol
+    model.train()
+    t0 = time.perf_counter()
+    last_loss = 0.0
+    bs = min(128, N)
+    for _ in range(steps):
+        if len(episodes) > 1 and recent_start < N:
+            n_rec = bs // 3
+            idx = torch.cat([torch.randint(recent_start, N, (n_rec,), device=device),
+                             torch.randint(0, N, (bs - n_rec,), device=device)])
         else:
-            U = np.zeros(H)
-            X, U = self._rollout(x0, U)
-            J = self._cost(X, U)
+            idx = torch.randint(0, N, (bs,), device=device)
+        loss = model.loss(ac_t[idx], pc_t[idx], act_t[idx], at_t[idx], pt_t[idx])
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        last_loss = float(loss.item())
 
-        # Break exact dead-bottom saddle point (sin(0) == 0 -> zero gradient)
-        if np.max(np.abs(U)) < 2.0 and abs(math.sin(x0[2])) < 0.08 and math.cos(x0[2]) > 0.0 and abs(x0[3]) < 0.5:
-            n1 = max(8, int(0.12 / self.dt))
-            U = np.zeros(H)
-            U[:n1] = 0.25 * u_max
-            U[n1:2 * n1 + 4] = -0.25 * u_max
-            X, U = self._rollout(x0, U)
-            J = self._cost(X, U)
-
-        mu = 1e-4
-        k_ff = np.empty(H)
-        K_fb = np.empty((H, 5))
-        n_iters = self.max_iters if self._warm else max(12, self.max_iters)
-
-        for _ in range(n_iters):
-            A, B = self._jacobians(X, U)
-            lx, lxx, lu, luu, lux = self._cost_derivs(X, U)
-
-            Vx, Vxx = lx[H].copy(), lxx[H].copy()
-            ok, max_k = True, 0.0
-
-            for t in range(H - 1, -1, -1):
-                At, Bt = A[t], B[t]
-                Vxx_r = Vxx.copy()
-                Vxx_r[0, 0] += mu; Vxx_r[1, 1] += mu; Vxx_r[2, 2] += mu; Vxx_r[3, 3] += mu; Vxx_r[4, 4] += mu
-
-                AV = At.T @ Vxx
-                Qx = lx[t] + At.T @ Vx
-                Qu = float(lu[t] + Bt @ Vx)
-                Qxx = lxx[t] + AV @ At
-                Vxx_r_B = Vxx_r @ Bt
-                Qux = lux[t] + Vxx_r_B @ At
-                Quu = float(luu + Bt @ Vxx_r_B)
-
-                if Quu <= 1e-9:
-                    ok = False
-                    break
-
-                ut = float(U[t])
-                if (ut >= u_max - 1e-6 and Qu < 0.0) or (ut <= -u_max + 1e-6 and Qu > 0.0):
-                    kt, Kt = 0.0, np.zeros(5)
-                    Vx, Vxx = Qx, Qxx
-                else:
-                    inv = -1.0 / Quu
-                    kt = inv * Qu
-                    Kt = inv * Qux
-                    Vx = Qx + kt * Qux
-                    M = Qxx + np.outer(Kt, Qux)
-                    Vxx = 0.5 * (M + M.T)
-                    if abs(kt) > max_k:
-                        max_k = abs(kt)
-
-                k_ff[t] = kt
-                K_fb[t] = Kt
-
-            if not ok:
-                mu = min(1e6, mu * 10.0)
-                continue
-            if max_k < 5e-2:
-                self.K = K_fb.copy()
-                break
-
-            accepted = False
-            for alpha_ls in (1.0, 0.35, 0.1):
-                X_new, U_new = self._rollout(x0, U, X_ref=X, k_ff=k_ff, K_fb=K_fb, alpha_ls=alpha_ls)
-                J_new = self._cost(X_new, U_new)
-                if J_new < J - 1e-9:
-                    imp = J - J_new
-                    X, U, J = X_new, U_new, J_new
-                    self.K = K_fb.copy()
-                    mu = max(1e-6, mu * 0.3)
-                    accepted = True
-                    break
-            if not accepted:
-                mu = min(1e6, mu * 10.0)
-                if mu >= 1e4:
-                    break
-            elif imp < 1e-3:
-                break
-
-        self.X, self.U, self._warm = X, U, True
-        u0 = float(U[0])
-        self.a_eff += self.beta * (u0 - self.a_eff)
-        return u0
+    model.eval()
+    if device.type == "mps":
+        torch.mps.synchronize()
+    return last_loss, time.perf_counter() - t0
 
 
-def run_bench(params: FurutaParams, port: str | None, log_path: str | None, trials: int = 5, duration: float = 6.0) -> None:
-    """Run headless swing-up + balance benchmark trials on the real robot."""
-    from sysid import drive_to, wait_for_home
+def get_device() -> torch.device:
+    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
-    dt = 0.012  # ~83 Hz lag-aware box-iLQR loop
-    mpc = FurutaMPC(params, dt=dt)
+
+# -----------------------------------------------------------------------------
+# Online Alternating Rollout <-> Training Loop on Real Robot
+# -----------------------------------------------------------------------------
+def run_online_train(limits: dict[str, float], port: str | None, ckpt_path: str, log_path: str | None,
+                     episodes_n: int, duration: float, batch_size: int, train_steps: int, resume: bool) -> None:
+    train_dev, infer_dev = get_device(), torch.device("cpu")
+    dt, K, P, H = 0.020, 3, 8, 24  # 50 Hz, 3 chunks x 8 steps = 0.48 s lookahead
+    max_accel = float(limits["max_accel"])
+
+    model = FurutaWorldModel(ctx_len=K, pred_len=P, d=64, layers=2, heads=4).to(infer_dev)
+    episodes: list[dict[str, np.ndarray]] = []
+    if resume and Path(ckpt_path).exists():
+        ckpt = torch.load(ckpt_path, map_location=infer_dev, weights_only=False)
+        episodes = ckpt.get("episodes", [])
+        try:
+            model.load_state_dict(ckpt["model"])
+            print(f"Resumed {ckpt_path} ({len(episodes)} prior episodes)")
+        except RuntimeError:
+            print(f"Architecture changed — refitting fresh model on {len(episodes)} saved episodes from {ckpt_path}...")
+            model.to(train_dev)
+            loss, tr_s = train_world_model(model, episodes, max_accel, train_dev, steps=max(1500, train_steps))
+            model.to(infer_dev)
+            torch.save({"model": model.state_dict(), "episodes": episodes, "limits": limits}, ckpt_path)
+            print(f"  Refitted: CE={loss:.2f} ({tr_s:.1f}s)")
+
+    ctrl = WorldModelMPPI(model, max_accel, infer_dev, horizon=H, batch_size=batch_size)
+    model.eval()
+    _ = ctrl.act(np.zeros(K, np.float32), np.zeros(K, np.float32), np.zeros(K, np.float32), 0.0)
+    ctrl.reset()
+
+    n_params = sum(x.numel() for x in model.parameters())
+    print(f"Train={train_dev} Infer={infer_dev} | Transformer={n_params/1e3:.1f}k params | dt={dt*1000:.0f}ms | P={P}x{H//P}=H={H} | MPPI B={batch_size} | max_accel={max_accel:.1f}")
     mcap_log = McapLog(log_path) if log_path else None
 
     try:
         with FurutaRobot(port=port) as robot:
-            s, _ = wait_for_home(robot)
+            s = robot.send()
+            if not s.homed or s.limit_max < 0.8:
+                s, _ = wait_for_home(robot)
             print(f"Connected to {robot.port}, homed: limits=[{s.limit_min:+.3f}, {s.limit_max:+.3f}] rad (±{math.degrees(s.limit_max):.1f} deg)")
             if s.limit_max < 0.8:
                 raise RuntimeError(f"Homing span too small ({s.limit_max:.3f} rad)")
-            mpc.lim = 0.85 * min(params.limit_max, s.limit_max)
 
-            caught_times = []
-            for trial in range(1, trials + 1):
+            for ep_i in range(1, episodes_n + 1):
                 drive_to(robot, 0.0, max_a=20.0)
-                time.sleep(2.2)
-                if trial == 1:
+                time.sleep(2.0 if ep_i == 1 else 1.0)
+                if ep_i == 1:
                     robot.zero_pendulum()
-                mpc.reset()
-                cmd_u, solve_ms = 0.0, 2.0
-                t_caught, streak, errs, arms, us, solves = None, 0, [], [], [], []
+
+                n = int(duration / dt)
+                arm_h = np.zeros(n, np.float32)
+                pend_h = np.zeros(n, np.float32)
+                u_h = np.zeros(n, np.float32)
+                solves, up_errs = [], []
+
+                ctrl.reset()
+                model.eval()
+                u_now = 0.0
                 t_next = time.perf_counter()
+                actual_n = 0
 
-                for k in range(int(duration / dt)):
-                    s = robot.send()
-                    t0 = time.perf_counter()
-                    al_c, ald_c = correct_pend(s.pend_pos, s.pend_vel, params)
-                    x = np.array([s.motor_pos, s.motor_vel, al_c, ald_c])
-                    x_pred = sim_step(x, mpc.a_eff, params, min(0.008, (solve_ms + 0.4) * 1e-3), substeps=2)
-                    cmd_u = mpc.act(x_pred)
-                    ms = (time.perf_counter() - t0) * 1000.0
-                    solve_ms = 0.8 * solve_ms + 0.2 * ms
-                    s = robot.step(cmd_u)
+                for t in range(n):
+                    s = robot.step(u_now)
                     if s.mode == Mode.FAULT:
-                        print(f"  Trial {trial}: FAULT {s.fault_names}")
+                        print(f"  Ep {ep_i}: FAULT {s.fault_names}")
                         break
+                    arm_h[t] = s.motor_pos
+                    pend_h[t] = s.pend_pos
+                    u_h[t] = u_now
+                    actual_n = t + 1
+                    up_err = abs(math.degrees(((s.pend_pos - math.pi + math.pi) % (2.0 * math.pi)) - math.pi))
+                    up_errs.append(up_err)
 
-                    al_c, ald_c = correct_pend(s.pend_pos, s.pend_vel, params)
-                    up_err = abs(math.degrees(float(wrap_pi(al_c - math.pi))))
-                    errs.append(up_err); arms.append(math.degrees(s.motor_pos)); us.append(cmd_u); solves.append(ms)
-                    if up_err < 10.0:
-                        streak += 1
-                        if streak >= 25 and t_caught is None:
-                            t_caught = (k - 24) * dt
-                    else:
-                        streak = 0
+                    idx = np.clip(np.arange(t - K + 1, t + 1), 0, t)
+                    u_idx = np.clip(idx - 1, 0, max(0, t - 1))
+                    u_ctx = np.where(idx == 0, 0.0, u_h[u_idx]) / max_accel
+
+                    t0 = time.perf_counter()
+                    u_next = ctrl.act(arm_h[idx], pend_h[idx], u_ctx, u_now / max_accel)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    solves.append(ms)
 
                     if mcap_log is not None:
                         ts = time.time_ns()
                         mcap_log.write("/state", {
-                            "motor_pos": s.motor_pos, "motor_vel": s.motor_vel,
-                            "pend_pos": al_c, "pend_vel": ald_c,
-                            "motor_deg": math.degrees(s.motor_pos), "pend_deg": math.degrees(al_c),
-                            "accel": cmd_u,
+                            "motor_pos": float(arm_h[t]), "pend_pos": float(pend_h[t]),
+                            "motor_deg": math.degrees(arm_h[t]), "pend_deg": math.degrees(pend_h[t]),
+                            "accel": u_now, "episode": len(episodes) + 1,
                         }, ts)
-                        mcap_log.write("/mpc", {"u": cmd_u, "solve_ms": ms, "upright_err_deg": up_err}, ts)
+                        mcap_log.write("/mpc", {"u": u_now, "solve_ms": ms, "upright_err_deg": up_err}, ts)
 
+                    u_now = u_next
                     t_next += dt
                     rem = t_next - time.perf_counter()
                     if rem > 0:
                         time.sleep(rem)
 
                 robot.disable()
-                errs_a, us_a = np.array(errs), np.array(us)
-                caught_times.append(t_caught)
-                tc = f"{t_caught:4.2f}s" if t_caught is not None else " MISS"
-                bal_du = float(np.std(np.diff(us_a[-125:]))) if len(us_a) > 125 else float("nan")
+                if actual_n > K + P:
+                    episodes.append({"arm": arm_h[:actual_n], "pend": pend_h[:actual_n], "u": u_h[:actual_n]})
+                    model.to(train_dev)
+                    loss, tr_s = train_world_model(model, episodes, max_accel, train_dev, steps=train_steps)
+                    model.to(infer_dev)
+                    torch.save({"model": model.state_dict(), "episodes": episodes, "limits": limits}, ckpt_path)
+                else:
+                    loss, tr_s = float("nan"), 0.0
+
+                up_a = np.array(up_errs) if up_errs else np.array([180.0])
+                peak = float(np.degrees(np.max(np.abs(pend_h[:actual_n])))) if actual_n else 0.0
+                time_up = float(np.sum(up_a < 15.0) * dt)
+                end_err = float(np.mean(up_a[-50:])) if len(up_a) >= 50 else float(np.mean(up_a))
                 print(
-                    f"  Trial {trial}/{trials}: caught={tc} | time<5deg={np.sum(errs_a < 5) * dt:4.2f}s/{duration:.1f}s "
-                    f"| end_err={np.mean(errs_a[-125:]):4.2f} deg | max|arm|={np.max(np.abs(arms)):4.1f} "
-                    f"| bal_du={bal_du:4.1f} | solve med={np.median(solves):.2f}ms p95={np.percentile(solves, 95):.2f}ms"
+                    f"Ep {len(episodes):2d} ({sum(len(e['arm']) for e in episodes)*dt:5.1f}s data): "
+                    f"peak={peak:5.1f}° | time<15°={time_up:4.2f}s/{duration:.1f}s | end_err={end_err:5.1f}° | "
+                    f"solve med={np.median(solves):4.1f}ms p95={np.percentile(solves, 95):4.1f}ms | "
+                    f"CE={loss:.2f} ({tr_s:.1f}s)"
                 )
-            ok = [t for t in caught_times if t is not None]
-            print(f"Summary: {len(ok)}/{trials} caught, avg={np.mean(ok) if ok else -1:.2f}s, times={[round(t, 2) if t is not None else None for t in caught_times]}")
     finally:
         if mcap_log is not None:
             mcap_log.close()
             print(f"Saved Foxglove log to {log_path}")
 
 
-def run_viz(params: FurutaParams, use_sim: bool, port: str | None, log_path: str | None) -> None:
+# -----------------------------------------------------------------------------
+# Interactive Raylib Visualizer (runs trained world_model.pt live on robot)
+# -----------------------------------------------------------------------------
+def run_viz(limits: dict[str, float], port: str | None, ckpt_path: str, log_path: str | None, batch_size: int) -> None:
     import pyray as rl
 
     BG = rl.Color(18, 20, 26, 255)
     TEXT, MUTED, ACCENT = rl.Color(230, 235, 245, 255), rl.Color(145, 155, 175, 255), rl.Color(86, 182, 245, 255)
     GREEN, YELLOW, RED = rl.Color(80, 215, 130, 255), rl.Color(245, 205, 75, 255), rl.Color(240, 85, 85, 255)
 
-    dt = 0.012  # ~83 Hz lag-aware box-iLQR loop
-    mpc = FurutaMPC(params, dt=dt)
-    robot = None if use_sim else FurutaRobot(port=port)
-    mcap_log = McapLog(log_path) if log_path else None
-    sim_state = np.array([0.0, 0.0, 0.05, 0.0])
+    train_dev, infer_dev = get_device(), torch.device("cpu")
+    dt, K, P, H = 0.020, 3, 8, 24
+    max_accel = float(limits["max_accel"])
+    model = FurutaWorldModel(ctx_len=K, pred_len=P, d=64, layers=2, heads=4).to(infer_dev)
+    episodes: list[dict[str, np.ndarray]] = []
+    if Path(ckpt_path).exists():
+        ckpt = torch.load(ckpt_path, map_location=infer_dev, weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        episodes = ckpt.get("episodes", [])
+        print(f"Loaded {ckpt_path} ({len(episodes)} episodes)")
+    model.eval()
 
-    title = "Furuta iLQR [SIM]" if use_sim else f"Furuta iLQR [ROBOT {robot.port}]"
+    ctrl = WorldModelMPPI(model, max_accel, infer_dev, horizon=H, batch_size=batch_size)
+    _ = ctrl.act(np.zeros(K, np.float32), np.zeros(K, np.float32), np.zeros(K, np.float32), 0.0)
+    ctrl.reset()
+
+    robot = FurutaRobot(port=port)
+    mcap_log = McapLog(log_path) if log_path else None
+
     rl.set_trace_log_level(rl.LOG_WARNING)
-    rl.init_window(920, 520, title)
+    rl.init_window(920, 520, f"Furuta Transformer-MPPI [{robot.port}]")
     rl.set_target_fps(int(round(1.0 / dt)))
 
-    mpc_enabled = use_sim  # auto-start in sim; require Enter on real robot for safety
-    cmd_u, solve_ms = 0.0, 2.0
-    fault_str, homed, mode_str = "NONE", use_sim, "iLQR"
+    mpc_enabled, cmd_u, solve_ms = False, 0.0, 14.0
+    a_buf = np.zeros(K, np.float32)
+    p_buf = np.zeros(K, np.float32)
+    u_buf = np.zeros(K, np.float32)
+    cur_a, cur_p, cur_u = [], [], []
+    s = robot.send()
 
     try:
         while not rl.window_should_close() and not rl.is_key_pressed(rl.KEY_Q):
             if rl.is_key_pressed(rl.KEY_ENTER):
                 mpc_enabled = not mpc_enabled
-                mpc.reset()
-                if not mpc_enabled and robot is not None:
+                ctrl.reset()
+                if not mpc_enabled:
                     robot.disable()
+                    if len(cur_a) > K + P:
+                        episodes.append({"arm": np.array(cur_a, np.float32), "pend": np.array(cur_p, np.float32), "u": np.array(cur_u, np.float32)})
+                    cur_a, cur_p, cur_u = [], [], []
             if rl.is_key_pressed(rl.KEY_SPACE):
                 mpc_enabled = False
-                mpc.reset()
-                if robot is not None:
-                    robot.disable()
-            if use_sim and rl.is_key_pressed(rl.KEY_R):
-                sim_state = np.array([0.0, 0.0, 0.05, 0.0])
-                mpc.reset()
-            if use_sim and rl.is_key_pressed(rl.KEY_K):
-                sim_state[3] += 4.0
-            if robot is not None and rl.is_key_pressed(rl.KEY_H):
+                ctrl.reset()
+                robot.disable()
+            if rl.is_key_pressed(rl.KEY_H):
                 mpc_enabled = False
                 robot.home()
-            if robot is not None and rl.is_key_pressed(rl.KEY_Z):
+            if rl.is_key_pressed(rl.KEY_Z):
                 robot.zero_pendulum()
+            if rl.is_key_pressed(rl.KEY_T) and episodes:
+                mpc_enabled = False
+                robot.disable()
+                model.to(train_dev)
+                loss, tr_s = train_world_model(model, episodes, max_accel, train_dev, steps=600)
+                model.to(infer_dev)
+                torch.save({"model": model.state_dict(), "episodes": episodes, "limits": limits}, ckpt_path)
+                print(f"Fine-tuned on {len(episodes)} episodes: CE={loss:.2f} ({tr_s:.1f}s)")
 
-            t0 = time.perf_counter()
-            if use_sim:
-                cmd_u = mpc.act(sim_state) if mpc_enabled else 0.0
+            if mpc_enabled and s.homed and s.mode not in (Mode.HOMING, Mode.FAULT):
+                s = robot.step(cmd_u)
+                a_buf[:-1], p_buf[:-1] = a_buf[1:], p_buf[1:]
+                a_buf[-1], p_buf[-1] = s.motor_pos, s.pend_pos
+                cur_a.append(a_buf[-1]); cur_p.append(p_buf[-1]); cur_u.append(cmd_u)
+                t0 = time.perf_counter()
+                u_next = ctrl.act(a_buf, p_buf, u_buf / max_accel, cmd_u / max_accel)
                 solve_ms = 0.8 * solve_ms + 0.2 * (time.perf_counter() - t0) * 1000.0
-                sim_state = sim_step(sim_state, cmd_u, params, dt, substeps=4)
-                x = sim_state
-                mode_str = "iLQR" if mpc_enabled else "IDLE"
+                u_buf[:-1] = u_buf[1:]; u_buf[-1] = cmd_u
+                cmd_u = u_next
+                mode_str = "WM-MPPI"
+                if s.mode == Mode.FAULT:
+                    mpc_enabled = False
             else:
                 s = robot.send()
-                homed = s.homed
-                fault_str = ",".join(s.fault_names) or "NONE"
                 mode_str = s.mode.name
-                al_c, ald_c = correct_pend(s.pend_pos, s.pend_vel, params)
-                x = np.array([s.motor_pos, s.motor_vel, al_c, ald_c])
-                if mpc_enabled and s.homed and s.mode not in (Mode.HOMING, Mode.FAULT):
-                    t0 = time.perf_counter()
-                    mpc.lim = 0.85 * min(params.limit_max, s.limit_max)
-                    x_pred = sim_step(x, mpc.a_eff, params, min(0.008, (solve_ms + 0.4) * 1e-3), substeps=2)
-                    cmd_u = mpc.act(x_pred)
-                    solve_ms = 0.8 * solve_ms + 0.2 * (time.perf_counter() - t0) * 1000.0
-                    s = robot.step(cmd_u)
-                    al_c, ald_c = correct_pend(s.pend_pos, s.pend_vel, params)
-                    x = np.array([s.motor_pos, s.motor_vel, al_c, ald_c])
-                    mode_str = "iLQR"
-                    if s.mode == Mode.FAULT:
-                        mpc_enabled = False
-                else:
-                    cmd_u = 0.0
-                    if mpc_enabled and not s.homed:
-                        mpc_enabled = False
+                a_buf[:-1], p_buf[:-1] = a_buf[1:], p_buf[1:]
+                a_buf[-1], p_buf[-1] = s.motor_pos, s.pend_pos
+                cmd_u = 0.0
+                u_buf[:] = 0.0
+                if mpc_enabled and not s.homed:
+                    mpc_enabled = False
+            homed = s.homed
+            fault_str = ",".join(s.fault_names) or "NONE"
 
-            up_err_deg = abs(math.degrees(float(wrap_pi(x[2] - math.pi))))
+            up_err_deg = abs(math.degrees(((s.pend_pos - math.pi + math.pi) % (2.0 * math.pi)) - math.pi))
             if mcap_log is not None:
                 ts = time.time_ns()
                 mcap_log.write("/state", {
-                    "motor_pos": float(x[0]), "motor_vel": float(x[1]),
-                    "pend_pos": float(x[2]), "pend_vel": float(x[3]),
-                    "motor_deg": math.degrees(x[0]), "pend_deg": math.degrees(x[2]),
-                    "accel": float(cmd_u),
+                    "motor_pos": s.motor_pos, "pend_pos": s.pend_pos,
+                    "motor_deg": math.degrees(s.motor_pos), "pend_deg": math.degrees(s.pend_pos),
+                    "accel": cmd_u,
                 }, ts)
-                mcap_log.write("/mpc", {
-                    "u": float(cmd_u), "solve_ms": float(solve_ms), "upright_err_deg": float(up_err_deg),
-                }, ts)
+                mcap_log.write("/mpc", {"u": cmd_u, "solve_ms": solve_ms, "upright_err_deg": up_err_deg}, ts)
 
-            balanced = mpc_enabled and up_err_deg < 10.0
+            balanced = mpc_enabled and up_err_deg < 12.0
             rl.begin_drawing()
             draw_panels(
-                x[0], x[1], x[2], x[3],
-                (params.limit_min, params.limit_max),
+                s.motor_pos, s.motor_vel, s.pend_pos, s.pend_vel,
+                (s.limit_min, s.limit_max) if s.homed else (limits["limit_min"], limits["limit_max"]),
                 pend_color=GREEN if balanced else None,
                 hud_height=140,
             )
-
             badge_col = GREEN if balanced else (YELLOW if mpc_enabled else ACCENT)
             rl.draw_rectangle_rounded(rl.Rectangle(36, 376, 130, 28), 0.25, 6, badge_col)
             rl.draw_text(mode_str, 48, 382, 16, BG)
             rl.draw_text(
-                f"u={cmd_u:+6.1f}/{params.max_accel:.0f} rad/s2   solve={solve_ms:4.1f} ms   up_err={up_err_deg:5.1f} deg",
+                f"u={cmd_u:+6.1f}/{max_accel:.0f}   B={batch_size}   solve={solve_ms:4.1f} ms   up_err={up_err_deg:5.1f} deg",
                 180, 382, 16, TEXT,
             )
-            if use_sim:
-                rl.draw_text("[Enter] Toggle iLQR   [K] Kick pendulum   [R] Reset   [Q] Quit", 36, 424, 15, MUTED)
-            else:
-                rl.draw_text(f"HOMED={homed}   FAULTS: {fault_str}", 36, 420, 15, RED if fault_str != "NONE" else GREEN)
-                rl.draw_text("[H] Home   [Z] Zero Pend   [Enter] Start/Stop iLQR   [Space] Disable   [Q] Quit", 36, 454, 15, MUTED)
+            rl.draw_text(f"HOMED={homed}   EPS={len(episodes)}   FAULTS: {fault_str}", 36, 420, 15, RED if fault_str != "NONE" else GREEN)
+            rl.draw_text("[H] Home  [Z] Zero  [Enter] Start/Stop  [T] Train  [Space] Disable  [Q] Quit", 36, 454, 15, MUTED)
             rl.end_drawing()
     finally:
         if mcap_log is not None:
             mcap_log.close()
-            print(f"Saved Foxglove log to {log_path}")
-        if robot is not None:
-            robot.close()
+        robot.close()
         rl.close_window()
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Furuta pendulum pure single-mode NumPy 5-state lag-aware box-iLQR")
-    p.add_argument("--sim", action="store_true", help="Run in offline simulator instead of real robot")
-    p.add_argument("--bench", action="store_true", help="Run headless 5-trial live benchmark on the real robot")
+    p = argparse.ArgumentParser(description="Discrete-token Transformer World Model + pure cos(alpha) MPPI")
+    p.add_argument("--train", action="store_true", help="Run alternating live rollouts & Transformer training")
+    p.add_argument("--resume", action="store_true", help="Resume from existing checkpoint during --train")
+    p.add_argument("--episodes", type=int, default=20, help="Number of alternating episodes for --train")
+    p.add_argument("--duration", type=float, default=8.0, help="Seconds per rollout episode")
+    p.add_argument("--steps", type=int, default=600, help="Gradient steps per episode")
+    p.add_argument("--batch", type=int, default=192, help="MPPI batch size (e.g. 64, 128, 192, 256)")
+    p.add_argument("--ckpt", default="world_model.pt", help="World model checkpoint path")
+    p.add_argument("--limits", default="limits.json", help="Calibration file from find_max_accel.py")
     p.add_argument("--port", default=None)
-    p.add_argument("--params", default="params.json")
-    p.add_argument("--log", default="mpc.mcap", help="MCAP output path")
+    p.add_argument("--log", default="world_model.mcap", help="MCAP output path")
     p.add_argument("--no-log", action="store_true", help="Disable MCAP logging")
     args = p.parse_args()
-    params = FurutaParams.load(args.params)
+
+    limits = load_limits(args.limits)
     log_path = None if args.no_log else args.log
-    if args.bench:
-        run_bench(params, port=args.port, log_path=log_path)
+    if args.train:
+        run_online_train(limits, args.port, args.ckpt, log_path, args.episodes, args.duration, args.batch, args.steps, args.resume)
     else:
-        run_viz(params, use_sim=args.sim, port=args.port, log_path=log_path)
+        run_viz(limits, args.port, args.ckpt, log_path, args.batch)
 
 
 if __name__ == "__main__":

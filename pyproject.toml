@@ -11,6 +11,7 @@ dependencies = [
     "mcap>=1.2",
     "numpy>=2.0",
     "raylib>=5.5",
+    "torch>=2.15.0",
 ]
 
 [project.scripts]
